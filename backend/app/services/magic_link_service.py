@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import logging
 import secrets
 from datetime import datetime, timedelta
@@ -88,18 +89,30 @@ def request_magic_link(db: Session, email: str) -> dict[str, str]:
     db.commit()
 
     link = f"{_public_base()}/?{urlencode({'magic_token': raw})}"
-    body = (
-        f"Hello {user.full_name},\n\n"
+    ttl = int(settings.magic_link_ttl_minutes or 15)
+    name = (user.full_name or "").strip() or "there"
+    body_text = (
+        f"Hello {name},\n\n"
         f"Use this link to sign in to Galaxy Sales Performance Tracker.\n"
-        f"It expires in {int(settings.magic_link_ttl_minutes or 15)} minutes and can be used once.\n\n"
+        f"It expires in {ttl} minutes and can be used once.\n\n"
         f"{link}\n\n"
         f"If you did not request this, you can ignore this email.\n"
+    )
+    safe_name = html.escape(name)
+    safe_link = html.escape(link, quote=True)
+    body_html = (
+        f"<p>Hello {safe_name},</p>"
+        f"<p>Use this link to sign in to Galaxy Sales Performance Tracker. "
+        f"It expires in {ttl} minutes and can be used once.</p>"
+        f'<p><a href="{safe_link}">Sign in</a></p>'
+        f"<p>If you did not request this, you can ignore this email.</p>"
     )
     try:
         email_service.send_email(
             to=user.email,
             subject="Your Galaxy sign-in link",
-            body_text=body,
+            body_text=body_text,
+            body_html=body_html,
         )
     except Exception as exc:
         _log.exception("magic_link_email_failed user_id=%s", user.id)
