@@ -6,12 +6,15 @@ Scripts and the FastAPI admin router both use this module (stdlib sqlite3 only).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger("galaxy.deal_store")
 
 ROOT = Path(__file__).resolve().parent.parent
 # Docker points this at a mounted directory: SQLite keeps -wal/-shm next to the file,
@@ -21,6 +24,8 @@ DB_PATH = Path(os.environ.get("GALAXY_DEALS_DB") or ROOT / "backend" / "galaxy.d
 # Running jobs older than this are treated as dead (worker recycle / crash).
 # Safety net if a worker dies mid-sync; Admin Cancel is the normal unlock path.
 _STALE_JOB_MINUTES = 20
+# Finished sync history kept for Admin Sync History UI; running jobs are never purged.
+_JOB_HISTORY_RETENTION_DAYS = 90
 
 PIPELINE_COLUMNS = [
     "Created Time",
@@ -130,7 +135,7 @@ def _job_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def reclaim_stale_jobs() -> int:
-    """Mark running jobs older than 45 minutes as interrupted. Returns how many were reclaimed."""
+    """Mark running jobs older than the stale window as interrupted. Returns how many were reclaimed."""
     now = datetime.utcnow()
     now_iso = now.isoformat()
     conn = _connect()
@@ -163,9 +168,59 @@ def reclaim_stale_jobs() -> int:
         conn.close()
 
 
+def purge_jobs_older_than(days: int = _JOB_HISTORY_RETENTION_DAYS) -> int:
+    """Delete finished sync jobs older than `days`. Never deletes running jobs."""
+    days = max(1, int(days))
+    cutoff = (datetime.utcnow() - timedelta(days=days)).isoformat()
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """
+            DELETE FROM crm_sync_jobs
+            WHERE status != 'running' AND started_at < ?
+            """,
+            (cutoff,),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+    finally:
+        conn.close()
+
+
+def list_jobs(*, page: int = 1, page_size: int = 20) -> tuple[list[dict[str, Any]], int]:
+    """Paginated sync history, newest first."""
+    reclaim_stale_jobs()
+    page = max(1, int(page))
+    page_size = min(100, max(1, int(page_size)))
+    offset = (page - 1) * page_size
+    conn = _connect()
+    try:
+        total = int(
+            conn.execute("SELECT COUNT(*) AS c FROM crm_sync_jobs").fetchone()["c"]
+        )
+        rows = conn.execute(
+            """
+            SELECT id, status, quarters, started_at, finished_at, last_error, result
+            FROM crm_sync_jobs
+            ORDER BY started_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            (page_size, offset),
+        ).fetchall()
+        return [_job_row(row) for row in rows], total
+    finally:
+        conn.close()
+
+
 def try_start_job(quarters: list[str]) -> str | None:
     """Insert a running job if none is active. Returns job_id or None if busy."""
     reclaim_stale_jobs()
+    try:
+        purged = purge_jobs_older_than()
+        if purged:
+            _log.info("crm_sync_jobs_purged count=%s retention_days=%s", purged, _JOB_HISTORY_RETENTION_DAYS)
+    except Exception:
+        _log.exception("crm_sync_jobs_purge_failed")
     job_id = str(uuid.uuid4())
     now_iso = datetime.utcnow().isoformat()
     conn = _connect()

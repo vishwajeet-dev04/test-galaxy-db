@@ -6,6 +6,7 @@ import {
   CloudDownload,
   Download,
   FileSpreadsheet,
+  History,
   Plus,
   RefreshCw,
   Save,
@@ -15,6 +16,7 @@ import {
   WifiOff,
   Clock,
   AlertCircle,
+  X,
 } from "lucide-react";
 import { AdminUsersPanel, type UserListResponse } from "./AdminUsersPanel";
 import { authHeaders, useAuth } from "../context/AuthContext";
@@ -25,9 +27,23 @@ import { formatDisplayDate, toISODate } from "../utils/fiscal";
 import { apiFetch, httpErrorMessage, isSessionExpiredStatus, notifySessionExpired } from "../utils/apiError";
 import { apiUrl } from "../utils/apiBase";
 
+type SyncIntervalUnit = "minutes" | "hours" | "days" | "weeks";
+
+const SYNC_INTERVAL_RANGES: Record<SyncIntervalUnit, { min: number; max: number }> = {
+  minutes: { min: 30, max: 1440 },
+  hours: { min: 1, max: 168 },
+  days: { min: 1, max: 30 },
+  weeks: { min: 1, max: 12 },
+};
+
+function parseSyncIntervalUnit(raw: unknown): SyncIntervalUnit {
+  if (raw === "minutes" || raw === "hours" || raw === "weeks" || raw === "days") return raw;
+  return "days";
+}
+
 interface SyncSchedule {
   enabled: boolean;
-  interval_unit: "days" | "weeks";
+  interval_unit: SyncIntervalUnit;
   interval_value: number;
   run_hour_ist: number;
   next_run: string | null;
@@ -44,6 +60,52 @@ interface SyncStatus {
   deals?: Record<string, number> | null;
   quarters?: string[];
   schedule?: SyncSchedule | null;
+}
+
+interface SyncHistoryItem {
+  job_id: string;
+  status: string;
+  running: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  last_error: string | null;
+  last_result: { quarters?: string[]; deal_counts?: Record<string, number>; total_deals?: number } | null;
+  quarters?: string[];
+}
+
+interface SyncHistoryResponse {
+  items: SyncHistoryItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+function formatSyncIst(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const normalized = /Z$|[+-]\d{2}:\d{2}$/.test(iso) ? iso : `${iso}Z`;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+}
+
+function syncDurationLabel(started: string | null, finished: string | null): string {
+  if (!started) return "—";
+  const startIso = /Z$|[+-]\d{2}:\d{2}$/.test(started) ? started : `${started}Z`;
+  const endIso = finished
+    ? /Z$|[+-]\d{2}:\d{2}$/.test(finished)
+      ? finished
+      : `${finished}Z`
+    : null;
+  const start = new Date(startIso).getTime();
+  const end = endIso ? new Date(endIso).getTime() : Date.now();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return "—";
+  const sec = Math.round((end - start) / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (min < 60) return `${min}m ${rem}s`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${min % 60}m`;
 }
 
 interface AdminStatus {
@@ -108,6 +170,50 @@ const DIVISIONS = ["S1", "S2", "CB", "GB", "South", "DataCentre", "GeoX"];
 const TYPES = ["IC", "TL", "AVP", "BU Head", "BU Head / TL", "Self", "Other"];
 const QUOTA_KEYS = ["q1_quota", "q2_quota", "h1_quota", "q3_quota", "q4_quota", "h2_quota", "annual_quota"] as const;
 const FIXED_HALF_KEYS = new Set(["h1_quota", "h2_quota", "annual_quota"]);
+
+const QUOTA_PERIOD_LABEL: Record<(typeof QUOTA_KEYS)[number], string> = {
+  q1_quota: "Q1",
+  q2_quota: "Q2",
+  h1_quota: "H1",
+  q3_quota: "Q3",
+  q4_quota: "Q4",
+  h2_quota: "H2",
+  annual_quota: "Annual",
+};
+
+function QuotaCrInput({
+  value,
+  onChange,
+  periodLabel,
+  financeFixed,
+  className,
+}: {
+  value: number;
+  onChange: (next: number) => void;
+  periodLabel: string;
+  financeFixed?: boolean;
+  className?: string;
+}) {
+  const unitHint = financeFixed
+    ? `${periodLabel} quota in ₹ Cr (Finance-fixed — not derived from quarters)`
+    : `${periodLabel} quota in ₹ Cr`;
+  return (
+    <div className="inline-flex items-center gap-1">
+      <input
+        type="number"
+        step="0.01"
+        value={value}
+        onChange={(e) => onChange(e.target.value === "" ? 0 : Number(e.target.value))}
+        aria-label={unitHint}
+        title={unitHint}
+        className={className}
+      />
+      <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-galaxy-muted" aria-hidden="true">
+        Cr
+      </span>
+    </div>
+  );
+}
 
 const emptyPerson = (): QuotaPerson => ({
   name: "",
@@ -180,12 +286,17 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
   const [syncStatusReady, setSyncStatusReady] = useState(false);
   const [scheduleDraft, setScheduleDraft] = useState<{
     enabled: boolean;
-    interval_unit: "days" | "weeks";
+    interval_unit: SyncIntervalUnit;
     interval_value: number;
   }>({ enabled: false, interval_unit: "days", interval_value: 1 });
   const [scheduleSaving, setScheduleSaving] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [scheduleNextRun, setScheduleNextRun] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyData, setHistoryData] = useState<SyncHistoryResponse | null>(null);
   const [newRow, setNewRow] = useState<QuotaPerson>(emptyPerson());
   const [expandedHistory, setExpandedHistory] = useState<Record<string, boolean>>({});
   const fileRef = useRef<HTMLInputElement>(null);
@@ -209,10 +320,13 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
 
   const applyScheduleFromCrm = (schedule: SyncSchedule | null | undefined) => {
     if (!schedule) return;
+    const unit = parseSyncIntervalUnit(schedule.interval_unit);
+    const range = SYNC_INTERVAL_RANGES[unit];
+    const rawValue = Number(schedule.interval_value) || range.min;
     setScheduleDraft({
       enabled: Boolean(schedule.enabled),
-      interval_unit: schedule.interval_unit === "weeks" ? "weeks" : "days",
-      interval_value: Number(schedule.interval_value) || 1,
+      interval_unit: unit,
+      interval_value: Math.min(range.max, Math.max(range.min, rawValue)),
     });
     setScheduleNextRun(schedule.next_run ?? null);
   };
@@ -342,12 +456,10 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
 
   const saveSchedule = async () => {
     if (scheduleSaving || syncBusy || syncStatus?.running || syncStatus?.status === "running") return;
-    const max = scheduleDraft.interval_unit === "weeks" ? 12 : 30;
-    if (scheduleDraft.interval_value < 1 || scheduleDraft.interval_value > max) {
+    const range = SYNC_INTERVAL_RANGES[scheduleDraft.interval_unit];
+    if (scheduleDraft.interval_value < range.min || scheduleDraft.interval_value > range.max) {
       setScheduleError(
-        scheduleDraft.interval_unit === "weeks"
-          ? "Interval must be 1–12 weeks"
-          : "Interval must be 1–30 days",
+        `Interval must be ${range.min}–${range.max} ${scheduleDraft.interval_unit}`,
       );
       return;
     }
@@ -374,9 +486,13 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
         setSyncStatus((prev) => ({ ...(prev || body.crm!), ...body.crm }));
         applyScheduleFromCrm(body.crm.schedule);
       }
+      const short =
+        scheduleDraft.interval_unit === "minutes" || scheduleDraft.interval_unit === "hours";
       setMessage(
         scheduleDraft.enabled
-          ? `Auto sync saved — every ${scheduleDraft.interval_value} ${scheduleDraft.interval_unit} at 02:00 IST`
+          ? short
+            ? `Auto sync saved — every ${scheduleDraft.interval_value} ${scheduleDraft.interval_unit}`
+            : `Auto sync saved — every ${scheduleDraft.interval_value} ${scheduleDraft.interval_unit} at 02:00 IST`
           : "Auto sync turned off",
       );
     } catch (err) {
@@ -385,6 +501,36 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
       setScheduleSaving(false);
     }
   };
+
+  const loadSyncHistory = async (page: number) => {
+    if (!token) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const body = await getJson<SyncHistoryResponse>(
+        `/api/admin/vtiger-sync/history?page=${page}&page_size=20`,
+        { headers: authHeaders(token) },
+        "Could not load sync history",
+      );
+      setHistoryData(body);
+      setHistoryPage(body.page || page);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : "Could not load sync history");
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const openSyncHistory = () => {
+    setHistoryPage(1);
+    setHistoryOpen(true);
+  };
+
+  useEffect(() => {
+    if (!historyOpen || !token) return;
+    void loadSyncHistory(historyPage);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload only when page/open changes
+  }, [historyOpen, historyPage, token]);
 
   const cancelSync = async () => {
     setError(null);
@@ -553,7 +699,11 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
 
   const downloadTemplate = async () => {
     try {
-      const res = await fetch(apiUrl("/api/admin/templates/data"), { headers: authHeaders(token) });
+      // Dedicated export URL (not the old Finance Galaxy_Data_Templates pack).
+      const res = await fetch(apiUrl("/api/admin/quotas/export"), {
+        headers: { ...authHeaders(token), "Cache-Control": "no-cache" },
+        cache: "no-store",
+      });
       if (!res.ok) {
         const raw = await res.text();
         if (isSessionExpiredStatus(res.status, raw)) notifySessionExpired();
@@ -561,17 +711,19 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
         try {
           json = raw ? JSON.parse(raw) : {};
         } catch (err) {
-          console.error("template_download_not_json", err);
+          console.error("roster_export_not_json", err);
         }
-        throw new Error(httpErrorMessage(res.status, json, raw, "Could not download template"));
+        throw new Error(httpErrorMessage(res.status, json, raw, "Could not download roster"));
       }
       const blob = await res.blob();
+      const stamp = new Date().toISOString().slice(0, 10);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "Galaxy_Data_Templates.xlsx";
+      a.download = `Galaxy_Quota_Roster_${stamp}.xlsx`;
       a.click();
       URL.revokeObjectURL(url);
+      setMessage(`Downloaded Galaxy_Quota_Roster_${stamp}.xlsx — one sheet, current roster. Edit then Import roster.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Download failed");
     }
@@ -741,7 +893,8 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
           <div>
             <p className="text-sm font-semibold text-galaxy-navy">Automatic sync schedule</p>
             <p className="mt-0.5 text-xs text-galaxy-muted">
-              When enabled, Galaxy starts a full FY sync on the due day at 02:00 IST. Manual Sync still works anytime.
+              When enabled, Galaxy starts a full FY sync on the schedule below. Days and weeks run at 02:00 IST;
+              minutes and hours run from the last sync time. Minutes minimum is 30. Manual Sync still works anytime.
             </p>
           </div>
           {!syncStatusReady ? (
@@ -765,16 +918,18 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
                   <span className="mb-1 block font-medium text-galaxy-navy">Every</span>
                   <input
                     type="number"
-                    min={1}
-                    max={scheduleDraft.interval_unit === "weeks" ? 12 : 30}
+                    min={SYNC_INTERVAL_RANGES[scheduleDraft.interval_unit].min}
+                    max={SYNC_INTERVAL_RANGES[scheduleDraft.interval_unit].max}
                     value={scheduleDraft.interval_value}
                     disabled={scheduleSaving || isRunning || !scheduleDraft.enabled}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const range = SYNC_INTERVAL_RANGES[scheduleDraft.interval_unit];
+                      const n = Number(e.target.value);
                       setScheduleDraft((d) => ({
                         ...d,
-                        interval_value: Number(e.target.value) || 1,
-                      }))
-                    }
+                        interval_value: Number.isFinite(n) ? n : range.min,
+                      }));
+                    }}
                     className={ui.field}
                   />
                 </label>
@@ -783,14 +938,22 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
                   <select
                     value={scheduleDraft.interval_unit}
                     disabled={scheduleSaving || isRunning || !scheduleDraft.enabled}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const unit = parseSyncIntervalUnit(e.target.value);
+                      const range = SYNC_INTERVAL_RANGES[unit];
                       setScheduleDraft((d) => ({
                         ...d,
-                        interval_unit: e.target.value === "weeks" ? "weeks" : "days",
-                      }))
-                    }
+                        interval_unit: unit,
+                        interval_value: Math.min(
+                          range.max,
+                          Math.max(range.min, d.interval_value < range.min ? range.min : d.interval_value),
+                        ),
+                      }));
+                    }}
                     className={`${ui.select} w-full`}
                   >
+                    <option value="minutes">Minutes</option>
+                    <option value="hours">Hours</option>
                     <option value="days">Days</option>
                     <option value="weeks">Weeks</option>
                   </select>
@@ -804,6 +967,15 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
                   {scheduleSaving ? "Saving…" : "Save schedule"}
                 </button>
               </div>
+              <p className="text-xs text-galaxy-muted">
+                {scheduleDraft.interval_unit === "minutes"
+                  ? "Minutes: choose at least 30 (up to 1440)."
+                  : scheduleDraft.interval_unit === "hours"
+                    ? "Hours: 1–168."
+                    : scheduleDraft.interval_unit === "weeks"
+                      ? "Weeks: 1–12, next run at 02:00 IST."
+                      : "Days: 1–30, next run at 02:00 IST."}
+              </p>
               <p className="text-xs text-galaxy-muted">
                 {scheduleDraft.enabled && scheduleNextRun
                   ? `Next run: ${new Date(scheduleNextRun).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`
@@ -851,6 +1023,15 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
           )}
           <button
             type="button"
+            onClick={openSyncHistory}
+            disabled={!syncStatusReady}
+            className={`${ui.btnGhost} w-full justify-center min-h-10 sm:w-auto`}
+          >
+            <History className="h-4 w-4" />
+            Sync history
+          </button>
+          <button
+            type="button"
             onClick={() => void rebuild()}
             disabled={busy || isRunning}
             className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-galaxy-border bg-white px-4 py-2.5 text-sm font-semibold text-galaxy-navy hover:bg-slate-50 focus:outline-none focus:ring-4 focus:ring-galaxy-navy/10 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
@@ -861,12 +1042,155 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
         </div>
       </div>
 
+      {historyOpen && (
+        <div
+          className="fixed inset-0 z-40 flex items-end justify-center bg-galaxy-navy/20 p-0 sm:items-center sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="sync-history-title"
+          onClick={() => setHistoryOpen(false)}
+        >
+          <div
+            className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-t-2xl bg-white shadow-lg sm:rounded-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-galaxy-border/60 px-4 py-3 sm:px-6">
+              <div>
+                <h3 id="sync-history-title" className="flex items-center gap-2 font-semibold text-galaxy-navy">
+                  <History className="h-4 w-4" />
+                  Sync history
+                </h3>
+                <p className="mt-0.5 text-xs text-galaxy-muted">Last 90 days of Vtiger sync jobs (newest first).</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(false)}
+                className={ui.btnGhost}
+                aria-label="Close sync history"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+              {historyLoading && <p className="text-sm text-galaxy-muted">Loading sync history…</p>}
+              {historyError && (
+                <p className="flex items-start gap-2 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700 ring-1 ring-red-100">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  {historyError}
+                </p>
+              )}
+              {!historyLoading && !historyError && (historyData?.items.length ?? 0) === 0 && (
+                <p className="text-sm text-galaxy-muted">No sync jobs in the last 90 days.</p>
+              )}
+
+              {!historyLoading && !historyError && (historyData?.items.length ?? 0) > 0 && (
+                <>
+                  <div className="hidden overflow-x-auto md:block">
+                    <table className="min-w-full text-sm">
+                      <thead className={ui.tableHead}>
+                        <tr>
+                          <th className="px-3 py-2 text-left">Started (IST)</th>
+                          <th className="px-3 py-2 text-left">Finished</th>
+                          <th className="px-3 py-2 text-left">Duration</th>
+                          <th className="px-3 py-2 text-left">Status</th>
+                          <th className="px-3 py-2 text-right">Deals</th>
+                          <th className="px-3 py-2 text-left">Error</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {historyData!.items.map((row) => (
+                          <tr key={row.job_id} className="border-b border-galaxy-border/60">
+                            <td className="px-3 py-2 whitespace-nowrap text-galaxy-navy">
+                              {formatSyncIst(row.started_at)}
+                            </td>
+                            <td className="px-3 py-2 whitespace-nowrap text-galaxy-muted">
+                              {formatSyncIst(row.finished_at)}
+                            </td>
+                            <td className="px-3 py-2 whitespace-nowrap text-galaxy-muted">
+                              {syncDurationLabel(row.started_at, row.finished_at)}
+                            </td>
+                            <td className="px-3 py-2">
+                              <span className={ui.badge}>{row.status}</span>
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono text-galaxy-navy">
+                              {row.last_result?.total_deals ?? "—"}
+                            </td>
+                            <td className="max-w-[14rem] truncate px-3 py-2 text-xs text-red-600" title={row.last_error || undefined}>
+                              {row.last_error || "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="space-y-3 md:hidden">
+                    {historyData!.items.map((row) => (
+                      <div key={row.job_id} className={`${ui.cardInner} space-y-1 p-4`}>
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="text-sm font-semibold text-galaxy-navy">{formatSyncIst(row.started_at)}</p>
+                          <span className={ui.badge}>{row.status}</span>
+                        </div>
+                        <p className="text-xs text-galaxy-muted">
+                          Finished {formatSyncIst(row.finished_at)} · {syncDurationLabel(row.started_at, row.finished_at)}
+                        </p>
+                        <p className="text-sm text-galaxy-navy">
+                          Deals: {row.last_result?.total_deals ?? "—"}
+                        </p>
+                        {row.last_error ? (
+                          <p className="text-xs text-red-600">{row.last_error}</p>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 border-t border-galaxy-border/60 px-4 py-3 text-sm text-galaxy-muted sm:px-6">
+              <span>
+                {historyData
+                  ? `${historyData.total} job${historyData.total === 1 ? "" : "s"} · page ${historyData.page}`
+                  : "—"}
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className={ui.btnGhost}
+                  disabled={historyLoading || historyPage <= 1}
+                  onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  className={ui.btnGhost}
+                  disabled={
+                    historyLoading ||
+                    !historyData ||
+                    historyData.page * historyData.page_size >= historyData.total
+                  }
+                  onClick={() => setHistoryPage((p) => p + 1)}
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <form onSubmit={(e) => void saveQuotas(e)} className={`${ui.card} space-y-4 p-4 sm:p-6`}>
         <div className="flex flex-col gap-4">
           <SectionHeader
-            label="Quota roster"
-            description="H1, H2 and Annual are independent Finance figures. Changing a team asks when they joined it. A move keeps the old team until that date. A wrong label is corrected with no date."
+            label="Quota roster (₹ Cr)"
+            description="All targets are in crores of rupees (₹ Cr). H1, H2 and Annual are independent Finance figures (not Q1–Q4 sums). Changing a team asks when they joined it."
           />
+          <p className="text-xs text-galaxy-muted">
+            Download roster → edit quotas in Excel → Import roster. Names missing from the file are removed on
+            import.
+          </p>
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
             <div className="relative w-full sm:w-52">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -893,20 +1217,20 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
             </select>
             <button
               type="button"
+              onClick={() => void downloadTemplate()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-galaxy-border bg-white px-3 py-2.5 text-sm font-semibold text-galaxy-navy hover:bg-slate-50 focus:outline-none focus:ring-4 focus:ring-galaxy-navy/10 sm:w-auto"
+            >
+              <Download className="h-4 w-4" />
+              Download roster
+            </button>
+            <button
+              type="button"
               onClick={() => fileRef.current?.click()}
               disabled={busy || isRunning}
               className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-galaxy-border bg-white px-3 py-2.5 text-sm font-semibold text-galaxy-navy hover:bg-slate-50 focus:outline-none focus:ring-4 focus:ring-galaxy-navy/10 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
             >
               <FileSpreadsheet className="h-4 w-4" />
-              Import T1
-            </button>
-            <button
-              type="button"
-              onClick={() => void downloadTemplate()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-galaxy-border bg-white px-3 py-2.5 text-sm font-semibold text-galaxy-navy hover:bg-slate-50 focus:outline-none focus:ring-4 focus:ring-galaxy-navy/10 sm:w-auto"
-            >
-              <Download className="h-4 w-4" />
-              Template
+              Import roster
             </button>
             <input
               ref={fileRef}
@@ -947,13 +1271,13 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
                 <th className="px-3 py-2">Joined</th>
                 <th className="px-3 py-2">Type</th>
                 <th className="px-3 py-2">Reports to</th>
-                <th className="px-3 py-2 text-right">Q1</th>
-                <th className="px-3 py-2 text-right">Q2</th>
-                <th className="px-3 py-2 text-right">H1</th>
-                <th className="px-3 py-2 text-right">Q3</th>
-                <th className="px-3 py-2 text-right">Q4</th>
-                <th className="px-3 py-2 text-right">H2</th>
-                <th className="px-3 py-2 text-right">Annual</th>
+                <th className="px-3 py-2 text-right">Q1 ₹Cr</th>
+                <th className="px-3 py-2 text-right">Q2 ₹Cr</th>
+                <th className="px-3 py-2 text-right">H1 ₹Cr</th>
+                <th className="px-3 py-2 text-right">Q3 ₹Cr</th>
+                <th className="px-3 py-2 text-right">Q4 ₹Cr</th>
+                <th className="px-3 py-2 text-right">H2 ₹Cr</th>
+                <th className="px-3 py-2 text-right">Annual ₹Cr</th>
                 <th className="px-3 py-2" />
               </tr>
             </thead>
@@ -1042,13 +1366,13 @@ export function AdminUploadsView({ onDataRefresh }: { onDataRefresh: () => void 
             {QUOTA_KEYS.map((key) => (
               <label key={key} className="text-xs">
                 <span className="mb-1 block uppercase tracking-wider text-slate-400">
-                  {key.replace("_quota", "").toUpperCase()}
+                  {QUOTA_PERIOD_LABEL[key]} ₹Cr
                 </span>
-                <input
-                  type="number"
-                  step="0.01"
+                <QuotaCrInput
                   value={newRow[key] ?? 0}
-                  onChange={(e) => setNewRow((r) => ({ ...r, [key]: Number(e.target.value) }))}
+                  onChange={(next) => setNewRow((r) => ({ ...r, [key]: next }))}
+                  periodLabel={QUOTA_PERIOD_LABEL[key]}
+                  financeFixed={FIXED_HALF_KEYS.has(key)}
                   className={`w-full rounded-lg border px-2 py-2 text-right font-mono text-sm focus:outline-none focus:ring-4 focus:ring-galaxy-navy/10 sm:w-20 ${
                     FIXED_HALF_KEYS.has(key) ? "border-amber-200 bg-amber-50" : "border-galaxy-border"
                   }`}
@@ -1219,15 +1543,14 @@ function RosterPersonRows({
         </td>
         {QUOTA_KEYS.map((key) => (
           <td key={key} className="px-3 py-1.5 text-right">
-            <input
-              type="number"
-              step="0.01"
+            <QuotaCrInput
               value={p[key] ?? 0}
-              onChange={(e) => onChangeQuota(key, e.target.value === "" ? 0 : Number(e.target.value))}
-              className={`w-20 rounded-lg border px-2 py-1 text-right font-mono text-xs ${
+              onChange={(next) => onChangeQuota(key, next)}
+              periodLabel={QUOTA_PERIOD_LABEL[key]}
+              financeFixed={FIXED_HALF_KEYS.has(key)}
+              className={`w-20 rounded-lg border px-2 py-1 text-right font-mono text-xs focus:outline-none focus:ring-4 focus:ring-galaxy-navy/10 ${
                 FIXED_HALF_KEYS.has(key) ? "border-amber-200 bg-amber-50" : "border-galaxy-border"
               }`}
-              title={FIXED_HALF_KEYS.has(key) ? "Finance-fixed — not derived from quarters" : undefined}
             />
           </td>
         ))}

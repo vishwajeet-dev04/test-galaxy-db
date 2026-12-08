@@ -165,3 +165,25 @@ def cancel_vtiger_sync(job_id: str | None = None) -> dict[str, Any]:
         raise VtigerSyncError("No sync is currently running", status_code=409)
     _log.info("vtiger_sync_cancelled job_id=%s", cancelled)
     return {"ok": True, "job_id": cancelled, "message": "Sync cancelled"}
+
+
+def list_sync_history(*, page: int = 1, page_size: int = 20) -> dict[str, Any]:
+    """Paginated crm_sync_jobs for Admin Sync History (newest first)."""
+    _scripts_on_path()
+    import deal_store  # type: ignore
+
+    page = max(1, int(page))
+    page_size = min(100, max(1, int(page_size)))
+    try:
+        purged = deal_store.purge_jobs_older_than()
+        if purged:
+            _log.info("crm_sync_jobs_purged count=%s", purged)
+    except Exception:
+        _log.exception("crm_sync_jobs_purge_failed")
+    items, total = deal_store.list_jobs(page=page, page_size=page_size)
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }

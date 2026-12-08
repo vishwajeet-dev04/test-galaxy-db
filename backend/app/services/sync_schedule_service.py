@@ -17,6 +17,16 @@ _log = logging.getLogger("galaxy.sync_schedule")
 SCHEDULE_PATH = settings.root / "config" / "crm_sync_schedule.json"
 IST = ZoneInfo("Asia/Kolkata")
 
+# Short intervals (minutes/hours) run wall-clock from last start; days/weeks snap to 02:00 IST.
+INTERVAL_UNITS = frozenset({"minutes", "hours", "days", "weeks"})
+SHORT_INTERVAL_UNITS = frozenset({"minutes", "hours"})
+INTERVAL_RANGES: dict[str, tuple[int, int]] = {
+    "minutes": (30, 1440),
+    "hours": (1, 168),
+    "days": (1, 30),
+    "weeks": (1, 12),
+}
+
 DEFAULT_SCHEDULE: dict[str, Any] = {
     "enabled": False,
     "interval_unit": "days",
@@ -45,7 +55,7 @@ def _normalize(raw: Any) -> dict[str, Any]:
         if "enabled" in raw:
             data["enabled"] = bool(raw["enabled"])
         unit = str(raw.get("interval_unit") or data["interval_unit"]).lower()
-        if unit in ("days", "weeks"):
+        if unit in INTERVAL_UNITS:
             data["interval_unit"] = unit
         try:
             val = int(raw.get("interval_value", data["interval_value"]))
@@ -66,17 +76,16 @@ def _normalize(raw: Any) -> dict[str, Any]:
 def _validate_for_save(body: dict[str, Any]) -> dict[str, Any]:
     enabled = bool(body.get("enabled", False))
     unit = str(body.get("interval_unit") or "days").lower().strip()
-    if unit not in ("days", "weeks"):
-        raise SyncScheduleError("interval_unit must be 'days' or 'weeks'")
+    if unit not in INTERVAL_UNITS:
+        raise SyncScheduleError("interval_unit must be minutes, hours, days, or weeks")
     try:
         value = int(body.get("interval_value"))
     except (TypeError, ValueError) as exc:
         raise SyncScheduleError("interval_value must be an integer") from exc
-    if unit == "days" and not (1 <= value <= 30):
-        raise SyncScheduleError("interval_value for days must be 1–30")
-    if unit == "weeks" and not (1 <= value <= 12):
-        raise SyncScheduleError("interval_value for weeks must be 1–12")
-    # run_hour_ist is fixed at 02:00 IST in v1 (Admin cannot change it yet).
+    lo, hi = INTERVAL_RANGES[unit]
+    if not (lo <= value <= hi):
+        raise SyncScheduleError(f"interval_value for {unit} must be {lo}–{hi}")
+    # run_hour_ist is fixed at 02:00 IST for days/weeks (Admin cannot change it yet).
     existing = get_schedule_raw()
     return {
         "enabled": enabled,
@@ -134,7 +143,12 @@ def _parse_utc(iso: str | None) -> datetime | None:
 
 def _interval_delta(schedule: dict[str, Any]) -> timedelta:
     value = int(schedule["interval_value"])
-    if schedule["interval_unit"] == "weeks":
+    unit = schedule["interval_unit"]
+    if unit == "minutes":
+        return timedelta(minutes=value)
+    if unit == "hours":
+        return timedelta(hours=value)
+    if unit == "weeks":
         return timedelta(weeks=value)
     return timedelta(days=value)
 
@@ -150,8 +164,8 @@ def _next_ist_hour_on_or_after(when_utc: datetime, hour_ist: int) -> datetime:
 
 def compute_next_run(schedule: dict[str, Any] | None = None, now: datetime | None = None) -> datetime | None:
     """
-    After last auto-start (or last successful sync, or now), add the interval,
-    then snap to the next 02:00 IST on or after that instant.
+    After last auto-start (or last successful sync, or now), add the interval.
+    Days/weeks then snap to the next 02:00 IST; minutes/hours use the wall clock as-is.
     Returns None when disabled.
     """
     sched = schedule or get_schedule_raw()
@@ -172,6 +186,9 @@ def compute_next_run(schedule: dict[str, Any] | None = None, now: datetime | Non
         anchor = now_utc
 
     after = anchor + _interval_delta(sched)
+    unit = str(sched.get("interval_unit") or "days")
+    if unit in SHORT_INTERVAL_UNITS:
+        return after
     hour = int(sched.get("run_hour_ist") or 2)
     return _next_ist_hour_on_or_after(after, hour)
 

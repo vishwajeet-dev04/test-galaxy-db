@@ -208,7 +208,7 @@ Shared by all Gunicorn workers (not process memory).
 | `last_error` | TEXT | Safe UI message only (no stack / CRM internals) |
 | `result` | TEXT | JSON `{ quarters, deal_counts, total_deals }` |
 
-`try_start_job` uses `BEGIN IMMEDIATE`. GET status also calls `reclaim_stale_jobs()` (same 20-minute rule). Admin can cancel via `PUT … { sync_cancel: true }`. `finish_job` only updates a row that is still `running`. `replace_quarter` refuses to DELETE if existing count > 0 and incoming rows == 0. CLI `vtiger_sync.py` uses the same job lock. FY windows are derived from 1 Apr of the current Indian FY (not hardcoded 2026–2027).
+`try_start_job` uses `BEGIN IMMEDIATE`. GET status also calls `reclaim_stale_jobs()` (same 20-minute rule). Admin can cancel via `PUT … { sync_cancel: true }`. `finish_job` only updates a row that is still `running`. `replace_quarter` refuses to DELETE if existing count > 0 and incoming rows == 0. CLI `vtiger_sync.py` uses the same job lock. FY windows are derived from 1 Apr of the current Indian FY (not hardcoded 2026–2027). Non-running jobs with `started_at` older than **90 days** are deleted on sync start and when listing history (`purge_jobs_older_than`).
 
 Payload keys (pipeline shape): Opportunity Number, Organization Name, Opportunity Led By, Category, Sub Category, Brand, Amount, Estimated Bottomline, Actual Bottomline -, Expected Close Date, Deal Status, OPF No., Division (usually empty in CRM — derived at build), plus `_quarter` on load.
 
@@ -259,11 +259,13 @@ All JSON. JWT: `Authorization: Bearer <token>` except login and health.
 | GET | `/api/admin/uploads/status` | admin | Alias of `/status` |
 | GET | `/api/admin/quotas` | admin | Roster + `bu_annual_quotas` + `accounts` (login list, up to 100) + `crm` (deal counts + latest sync job). Chrome is not asked for `/users`/`/logins`/`/directory`/`status`. |
 | PUT | `/api/admin/quotas` | admin | Full-replace `ic_quotas.json` when `people` is sent. `{ account: { op: create\|update\|delete } }` does login CRUD. `{ sync: true }` starts a full-FY Vtiger job (same as POST `/vtiger-sync`). `{ sync_cancel: true }` cancels the running job. `{ sync_schedule: { enabled, interval_unit, interval_value } }` saves auto-sync (no rebuild). An RTM change is either `transfer_start` (they moved) or `rtm_correction` (the old team was wrong). `{ history: { name, assignments[] } }` (no `people`) replaces one person's full RTM history (400 invalid rows, 404 unknown name; returns `division` + `assignments`). Then rebuild + `seed_users`. **409** if a sync job is running (roster save and history). |
-| GET | `/api/admin/templates/data` | admin | Download `files/Galaxy_Data_Templates.xlsx` |
-| POST | `/api/admin/quotas/import` | admin | T1 sheet → roster. Missing names are **dropped**. RTM diff → transfer dated today. |
+| GET | `/api/admin/quotas/export` | admin | Live **Quota Roster** Excel only (`Galaxy_Quota_Roster_YYYY-MM-DD.xlsx`; single sheet `Quota Roster`, current members + ₹ Cr). Edit → Import roster. `Cache-Control: no-store`. |
+| GET | `/api/admin/templates/data` | admin | Alias of `/quotas/export`. Static `files/Galaxy_Data_Templates.xlsx` is archive-only (not served). |
+| POST | `/api/admin/quotas/import` | admin | Quota Roster / T1 sheet → roster. Missing names are **dropped**. RTM diff → transfer dated today. |
 | POST | `/api/admin/reparse` | admin | Rebuild JSON from SQLite + config. **409** if a sync job is running. |
 | POST | `/api/admin/vtiger-sync?quarter=all` | admin | Starts a SQLite-backed job (daemon thread) then rebuild. Default `all` = Q1–Q4. Scripts may pass `q1`/`q2`/`q3`/`q4`/`h1`/`h2`. Returns `{ ok, job_id, quarters }`. 409 if already running. |
 | GET | `/api/admin/vtiger-sync/status?job_id=` | admin | `{ job_id, status, running, last_run, last_result, last_error, deals, configured }`. Omit `job_id` for latest. |
+| GET | `/api/admin/vtiger-sync/history?page=&page_size=` | admin | Paginated `crm_sync_jobs` `{ items, total, page, page_size }` (newest first). Finished jobs older than **90 days** are purged (never deletes `running`). Path avoids the word `status` (Chrome HTML-403). |
 | GET | `/api/admin/directory?page=&page_size=&q=` | admin | Paginated logins `{ items, total, page, page_size }` (aliases `/logins` and `/users`) |
 | POST | `/api/admin/directory` | admin | Create login (password required, bcrypt cost 12) |
 | PATCH | `/api/admin/directory/{id}` | admin | Update name/email/role/`employee_name`/`is_active`; optional password |
@@ -699,11 +701,28 @@ When debugging “dashboard ≠ Vtiger report”, recompute from SQLite with §9
 
 ### 2026-11-25 — Admin auto-sync schedule + Cancel sync
 
-- Admin can enable automatic full-FY Vtiger sync: every N days (1–30) or N weeks (1–12), always at **02:00 IST**. Manual Sync unchanged.
+- Admin can enable automatic full-FY Vtiger sync: every N **minutes (30–1440)**, **hours (1–168)**, days (1–30), or weeks (1–12). Days/weeks snap to **02:00 IST**; minutes/hours run from last sync (no 02:00 snap). Manual Sync unchanged.
 - Settings in `config/crm_sync_schedule.json` (Docker seeds once like `ic_quotas.json`). `GET /api/admin/quotas` → `crm.schedule` (+ `next_run`); `PUT /api/admin/quotas` `{ "sync_schedule": { enabled, interval_unit, interval_value } }`.
 - In-process ticker on FastAPI startup (~60s) calls `sync_schedule_service.maybe_run_due()`; skips if disabled, Vtiger not configured, or a job is running. Safe with Gunicorn **1 worker**.
 - Sync start/run moved to `services/vtiger_sync_service.py` (shared by Admin button and ticker).
 - **Cancel sync:** `PUT /api/admin/quotas` `{ "sync_cancel": true }` marks the running job `error` / “Cancelled by admin”. Worker checks between retries/pages/quarters and stops. Stale reclaim lowered **45 → 20 min** as a safety net. A single in-flight HTTP call (up to 180s) may still finish before abort is noticed.
+
+### 2026-12-08 — Auto-sync minutes / hours
+
+- `interval_unit` also accepts `minutes` (min **30**) and `hours`. Short intervals do not use the 02:00 IST snap.
+
+### 2026-12-08 — Sync History (90-day retention)
+
+- Admin Sync: **Sync history** button → modal listing `crm_sync_jobs` (started/finished IST, duration, status, deals, error).
+- `GET /api/admin/vtiger-sync/history` paginated. Finished jobs older than 90 days purged on sync start and history fetch; running jobs never deleted.
+
+### 2026-12-08 — Admin quota roster ₹ Cr labels
+
+- Quota roster section, column headers, and cell inputs show **₹ Cr** so targets are not read as bare numbers.
+
+### 2026-12-08 — Download current Quota roster Excel
+
+- Admin **Download roster** builds a filled **Quota Roster** sheet from live `ic_quotas.json` (Admin headers: Name, RTM/BU, Q1 ₹Cr…). Edit in Excel → **Import roster**. Legacy Finance T1 column names still import. Names omitted from the file are still dropped on import.
 
 ### 2026-11-02 — Mobile UX polish (calendar, header, Admin)
 

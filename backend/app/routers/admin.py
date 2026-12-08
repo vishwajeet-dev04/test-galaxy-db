@@ -6,14 +6,14 @@ from datetime import datetime
 from typing import Annotated, Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
 from app.models import User
-from app.quota_template import parse_t1_workbook
+from app.quota_template import build_quota_roster_workbook, parse_t1_workbook
 from app.schemas import AdminUserCreate, AdminUserList, AdminUserUpdate, UploadResult, UserOut, user_out
 from app.security import require_admin
 from app.seed import seed_users
@@ -415,16 +415,46 @@ def save_quotas(
     return {"ok": True, "message": f"Saved {len(out)} people and rebuilt dashboard", "count": len(out)}
 
 
+def _quota_roster_xlsx_response() -> Response:
+    """Live simple Quota Roster Excel (one sheet, current members + ₹ Cr values)."""
+    raw = _load_json(IC_QUOTAS_PATH)
+    if not isinstance(raw, dict):
+        raw = {}
+    people: list[dict[str, Any]] = []
+    for name, cfg in raw.items():
+        if str(name).startswith("_") or not isinstance(cfg, dict):
+            continue
+        row = dict(cfg)
+        row["name"] = name
+        people.append(row)
+    try:
+        content = build_quota_roster_workbook(people)
+    except Exception:
+        _log.exception("quota_roster_export_failed")
+        raise HTTPException(status_code=500, detail="Could not build roster Excel") from None
+    stamp = datetime.utcnow().strftime("%Y-%m-%d")
+    filename = f"Galaxy_Quota_Roster_{stamp}.xlsx"
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
+
+
+@router.get("/quotas/export")
+def export_quota_roster(user: Annotated[User, Depends(require_admin)]):
+    """Download current Quota roster as a simple Excel (edit → Import roster)."""
+    return _quota_roster_xlsx_response()
+
+
 @router.get("/templates/data")
 def download_data_template(user: Annotated[User, Depends(require_admin)]):
-    path = settings.files_dir / "Galaxy_Data_Templates.xlsx"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Galaxy_Data_Templates.xlsx is not in the files folder")
-    return FileResponse(
-        path,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        filename="Galaxy_Data_Templates.xlsx",
-    )
+    """Alias of /quotas/export (kept so older UI builds still work)."""
+    return _quota_roster_xlsx_response()
 
 
 @router.post("/quotas/import")
@@ -435,7 +465,7 @@ def import_t1_template(
 ):
     name = (file.filename or "").lower()
     if not name.endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Upload the Finance .xlsx template (T1 sheet)")
+        raise HTTPException(status_code=400, detail="Upload a Quota Roster .xlsx (Download roster first)")
     max_bytes = 5 * 1024 * 1024
     content = file.file.read(max_bytes + 1)
     if len(content) > max_bytes:
@@ -486,6 +516,16 @@ def vtiger_sync_status(
     job_id: Optional[str] = Query(None),
 ):
     return _sync_status_payload(job_id)
+
+
+@router.get("/vtiger-sync/history")
+def vtiger_sync_history(
+    user: Annotated[User, Depends(require_admin)],
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
+    # Path must not contain "status" (Chrome HTML-403 quirk). Admin Sync History UI.
+    return vtiger_sync_service.list_sync_history(page=page, page_size=page_size)
 
 
 @router.post("/vtiger-sync")

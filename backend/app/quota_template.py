@@ -1,13 +1,16 @@
-"""Parse Finance Galaxy_Data_Templates.xlsx (T1 IC Quota Roster)."""
+"""Parse / build Quota Roster Excel (import + live roster export)."""
 
 from __future__ import annotations
 
 from io import BytesIO
 from typing import Any
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
 
 HEADER_ALIASES = {
+    # Legacy Finance T1 headers (still accepted on import)
     "canonical name": "name",
     "canonical_name": "name",
     "employee initial": "initial",
@@ -25,13 +28,44 @@ HEADER_ALIASES = {
     "bl h1 quota cr": "bl_h1_quota",
     "bl annual quota cr": "bl_annual_quota",
     "notes": "notes",
+    # Admin Quota Roster export headers
+    "name": "name",
+    "rtm/bu": "division",
+    "rtm bu": "division",
+    "reports to": "reporting_manager",
+    "type": "type",
+    "q1 cr": "q1_quota",
+    "q2 cr": "q2_quota",
+    "h1 cr": "h1_quota",
+    "q3 cr": "q3_quota",
+    "q4 cr": "q4_quota",
+    "h2 cr": "h2_quota",
+    "annual cr": "annual_quota",
 }
+
+# Dedicated Quota Roster layout (matches Admin UI language + ₹ Cr).
+QUOTA_ROSTER_EXPORT_HEADERS = [
+    "Name",
+    "RTM/BU",
+    "Reports to",
+    "Type",
+    "Q1 ₹Cr",
+    "Q2 ₹Cr",
+    "H1 ₹Cr",
+    "Q3 ₹Cr",
+    "Q4 ₹Cr",
+    "H2 ₹Cr",
+    "Annual ₹Cr",
+]
+
+_COLUMN_WIDTHS = [22, 12, 22, 12, 10, 10, 10, 10, 10, 10, 12]
 
 RTM_DIVISIONS = ["S1", "S2", "CB", "GB", "South", "DataCentre", "GeoX"]
 
 
 def _norm_header(value: Any) -> str:
-    return " ".join(str(value or "").replace("\n", " ").lower().split())
+    text = str(value or "").replace("\n", " ").replace("₹", " ")
+    return " ".join(text.lower().split())
 
 
 def _num(value: Any) -> float | None:
@@ -49,11 +83,12 @@ def _num(value: Any) -> float | None:
 
 
 def parse_t1_workbook(content: bytes) -> list[dict[str, Any]]:
-    """Return roster rows from the T1 sheet (or the first sheet with a canonical-name header)."""
+    """Return roster rows from Quota Roster / T1 sheet (or first sheet with name+division)."""
     wb = load_workbook(BytesIO(content), data_only=True, read_only=False)
     sheet = None
     for name in wb.sheetnames:
-        if name.lower().startswith("t1") or "quota roster" in name.lower():
+        lower = name.lower()
+        if lower.startswith("t1") or "quota roster" in lower:
             sheet = wb[name]
             break
     if sheet is None:
@@ -73,8 +108,8 @@ def parse_t1_workbook(content: bytes) -> list[dict[str, Any]]:
             break
     if header_row is None:
         raise ValueError(
-            "Could not find the T1 header row. Expected columns like "
-            "'canonical name', 'division', 'H1 quota cr'."
+            "Could not find the Quota Roster header row. Expected columns like "
+            "'Name', 'RTM/BU', 'Q1 ₹Cr' (or legacy 'Canonical Name', 'Division')."
         )
 
     people: list[dict[str, Any]] = []
@@ -84,7 +119,7 @@ def parse_t1_workbook(content: bytes) -> list[dict[str, Any]]:
         for c, key in colmap.items():
             raw[key] = sheet.cell(r, c).value
         name = " ".join(str(raw.get("name") or "").split())
-        if not name or name.lower().startswith("canonical"):
+        if not name or name.lower() in ("canonical", "canonical name", "name"):
             continue
         if name in seen:
             continue
@@ -109,5 +144,55 @@ def parse_t1_workbook(content: bytes) -> list[dict[str, Any]]:
         })
     wb.close()
     if not people:
-        raise ValueError("T1 sheet has a header but no roster rows")
+        raise ValueError("Quota Roster sheet has a header but no roster rows")
     return people
+
+
+def _quota_cell(value: Any) -> float:
+    n = _num(value)
+    return float(n) if n is not None else 0.0
+
+
+def build_quota_roster_workbook(people: list[dict[str, Any]]) -> bytes:
+    """Build a single-sheet Quota Roster workbook from live roster rows (amounts in ₹ Cr)."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Quota Roster"
+    ws.append(list(QUOTA_ROSTER_EXPORT_HEADERS))
+
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    ws.freeze_panes = "A2"
+    for idx, width in enumerate(_COLUMN_WIDTHS, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+
+    rows = sorted(
+        (p for p in people if isinstance(p, dict) and str(p.get("name") or "").strip()),
+        key=lambda p: str(p.get("name") or "").lower(),
+    )
+    for person in rows:
+        ws.append(
+            [
+                " ".join(str(person.get("name") or "").split()),
+                str(person.get("division") or "").strip(),
+                " ".join(str(person.get("reporting_manager") or "").split()) or None,
+                str(person.get("type") or "IC").strip() or "IC",
+                _quota_cell(person.get("q1_quota")),
+                _quota_cell(person.get("q2_quota")),
+                _quota_cell(person.get("h1_quota")),
+                _quota_cell(person.get("q3_quota")),
+                _quota_cell(person.get("q4_quota")),
+                _quota_cell(person.get("h2_quota")),
+                _quota_cell(person.get("annual_quota")),
+            ]
+        )
+
+    buf = BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def build_t1_workbook(people: list[dict[str, Any]]) -> bytes:
+    """Alias for callers that still use the old name."""
+    return build_quota_roster_workbook(people)
