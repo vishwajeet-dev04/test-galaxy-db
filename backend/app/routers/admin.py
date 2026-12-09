@@ -459,6 +459,7 @@ def download_data_template(user: Annotated[User, Depends(require_admin)]):
 
 @router.post("/quotas/import")
 def import_t1_template(
+    request: Request,
     user: Annotated[User, Depends(require_admin)],
     db: Annotated[Session, Depends(get_db)],
     file: UploadFile = File(...),
@@ -493,7 +494,8 @@ def import_t1_template(
             person.transfer_start = today.isoformat()
         people.append(person)
     body = QuotaSaveRequest(people=people)
-    result = save_quotas(body, user, db)
+    # save_quotas is the PUT /quotas handler — pass Request first (same signature).
+    result = save_quotas(request, body, user, db)
     result["message"] = f"Imported {result['count']} people from {file.filename} and rebuilt dashboard"
     return result
 
